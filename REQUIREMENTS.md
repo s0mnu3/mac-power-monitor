@@ -55,11 +55,16 @@
 
 ---
 
-## 3. 已验证硬件与系统范围
+## 3. 适用范围与已验证边界
 
 - **实测机型**：Apple M4 Mac mini（`Mac16,10`，arm64）
 - **实测系统**：macOS 27.2.1（Darwin 26）
-- **理论兼容**：Apple Silicon（M1 / M2 / M3 / M4 系列 MacBook、Mac mini、Mac Studio、iMac），电池机型自动附带电量/充电状态字段；Intel Mac 可降级读取可用 SMC 与 `rusage` 指标。
+- **主统计口径**：默认统计**整机直流总功耗**（AppleSMC `PSTR`，含 SoC、内存、SSD、主板、风扇与接口等全机负载），可一键切换至含电源损耗的**墙插估算**；同时单独采集并展示 **SoC 芯片域（`PHPC`）** 与 **GPU（`IOReport`）** 分项功耗。
+- **适用范围与明确限制**：
+  - 本版本优先面向 **Apple Silicon 台式 Mac（如 Mac mini / Mac Studio）** 并完成实机全链路验证。
+  - **不支持独立记录内置屏幕、键盘背光、SSD、Wi-Fi 等外设分项功耗**（这些功耗包含在整机 `PSTR` 总值中）。
+  - Apple Silicon MacBook（M1–M4）理论可运行整机与软件统计，但因缺乏笔记本真机测试环境，**笔记本电池充放电专卡与内置屏幕背光轨采集未纳入本版本**（数据库表已预留 `battery_pct` / `is_charging` / `external_connected` 字段）。
+  - Intel Mac 未测试，不保证 PMU 硬件累加器与 SMC 键名兼容。
 
 ---
 
