@@ -1,14 +1,14 @@
 {
   "name": "mac-power",
   "displayName": "Mac 能耗监控",
-  "version": "1.1.0",
-  "description": "免管理员权限实时监测 Mac 整机功耗、运行/休眠分离的日总日均与周总周均能耗，并按软件统计耗电排行与历史趋势。",
+  "version": "1.2.0",
+  "description": "免管理员权限实时监测 Mac 整机功耗、运行/休眠分离的日总日均与周总周均能耗，按日历查看历史耗电量，并按软件统计耗电排行与历史趋势。",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/s0mnu3/mac-power-monitor",
   "homepage": "https://github.com/s0mnu3/mac-power-monitor",
   "suggestedPrompts": [
     "打开 Mac 能耗面板看看现在的实时功耗和今日能耗",
-    "分析一下我今天和本周哪些软件最耗电",
-    "看看我最近的休眠平均功耗和近 7 天电费趋势"
+    "查看上个月 15 日的耗电量、运行和休眠明细及电费",
+    "分析一下本周哪些软件最耗电，以及休眠功耗和电费"
   ]
 }

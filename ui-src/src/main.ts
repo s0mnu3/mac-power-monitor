@@ -3,7 +3,9 @@ import {
   applyDocumentTheme,
   applyHostFonts,
   applyHostStyleVariables,
-} from "@modelcontextprotocol/ext-apps";
+} from "@modelcontextprotocol/ext-apps/app-with-deps";
+import { icon } from "./icons";
+import { renderCalendar, shiftMonth, type CalendarMonth } from "./calendar";
 
 interface MachineInfo {
   model: string;
@@ -34,7 +36,8 @@ interface RealtimeInfo {
   external_connected: boolean;
 }
 
-interface TodayStats {
+interface DayStats {
+  has_data: boolean;
   date: string;
   total_wh: number;
   wall_total_wh: number;
@@ -167,7 +170,7 @@ interface PowerSummary {
   machine: MachineInfo;
   settings: SettingsInfo;
   realtime: RealtimeInfo;
-  today: TodayStats;
+  today: DayStats;
   week: WeekStats;
   sleep_sessions: SleepSession[];
   top_app: AppItem | null;
@@ -177,6 +180,14 @@ interface PowerSummary {
   app_range: "realtime" | "today" | "week";
   apps: AppItem[];
 }
+
+interface PowerHistory extends CalendarMonth {
+  price_per_kwh: number;
+  day: DayStats;
+  hourly: HourlyPoint[];
+}
+
+type HistoryQuery = { month?: string; date?: string };
 
 interface AppHistory {
   app_name: string;
@@ -199,6 +210,11 @@ interface AppHistory {
 }
 
 let data: PowerSummary | null = null;
+let view: "overview" | "history" = "overview";
+let historyData: PowerHistory | null = null;
+let historyQuery: HistoryQuery = {};
+let historyError = "";
+let historyRequest = 0;
 let chartTab: "realtime" | "hourly" | "daily" = "realtime";
 let appRange: "realtime" | "today" | "week" = "today";
 let weekMode: "7d" | "calendar" = "7d";
@@ -208,11 +224,12 @@ let autoRefresh = true;
 let searchQuery = "";
 let expandedApp: string | null = null;
 let appHistoryCache = new Map<string, AppHistory>();
-let inFlight = false;
+let summaryRequest = 0;
+let summaryError = "";
 let canSendMessage = false;
 let editingPrice = false;
 
-const app = new App({ name: "MacPowerMonitor", version: "1.1.0" }, {});
+const app = new App({ name: "MacPowerMonitor", version: "1.2.0" }, {});
 
 function esc(s: string): string {
   return s
@@ -222,14 +239,10 @@ function esc(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
-function fmtEnergy(wh: number): { main: string; sub: string } {
-  if (wh >= 1000) {
-    return { main: `${(wh / 1000).toFixed(2)} kWh`, sub: `${wh.toFixed(0)} Wh` };
-  }
-  if (wh >= 10) {
-    return { main: `${wh.toFixed(1)} Wh`, sub: `${(wh / 1000).toFixed(3)} kWh` };
-  }
-  return { main: `${wh.toFixed(2)} Wh`, sub: `${(wh * 1000).toFixed(0)} mWh` };
+function energyValue(wh: number): string {
+  return wh >= 1000
+    ? `${(wh / 1000).toFixed(2)} <small>kWh</small>`
+    : `${wh.toFixed(wh < 10 ? 2 : 1)} <small>Wh</small>`;
 }
 
 function fmtDuration(sec: number): string {
@@ -263,12 +276,21 @@ function fmtCost(cny: number): string {
   return `¥${cny.toFixed(2)}`;
 }
 
+function chartSize() {
+  const width = Math.min(1120, document.documentElement.clientWidth);
+  const split = view === "history" && width > 820;
+  const available = split ? (width - 56) / 2 : width - (width <= 560 ? 18 : width <= 864 ? 24 : 44);
+  return {
+    W: Math.max(240, available - (width <= 560 ? 26 : 38)),
+    H: width <= 560 ? 158 : 196,
+  };
+}
+
 function renderRealtimeChart(series: RealtimePoint[]): string {
   if (!series || series.length < 2) {
     return `<div class="chart-empty">后台采集中，等待生成更多实时功耗采样点（每 5 秒一条）...</div>`;
   }
-  const W = 720;
-  const H = 190;
+  const { W, H } = chartSize();
   const padL = 44;
   const padR = 14;
   const padT = 16;
@@ -278,7 +300,7 @@ function renderRealtimeChart(series: RealtimePoint[]): string {
 
   const vals = series.map((p) => (metricMode === "wall" ? p.wall_est_w : p.system_w));
   const gpuVals = series.map((p) => p.gpu_w);
-  const maxVal = Math.max(10, Math.ceil((Math.max(...vals) * 1.18) / 5) * 5);
+  const maxVal = Math.max(8, Math.ceil((Math.max(...vals, ...gpuVals) * 1.1) / 4) * 4);
 
   const pts = series.map((p, i) => {
     const x = padL + (i / (series.length - 1)) * plotW;
@@ -310,7 +332,7 @@ function renderRealtimeChart(series: RealtimePoint[]): string {
     })
     .join("");
 
-  const xCount = Math.min(5, series.length);
+  const xCount = Math.min(W < 380 ? 4 : 6, series.length);
   let xAxisSvg = "";
   for (let i = 0; i < xCount; i++) {
     const idx = Math.round((i / Math.max(1, xCount - 1)) * (series.length - 1));
@@ -346,7 +368,7 @@ function renderRealtimeChart(series: RealtimePoint[]): string {
         ${hitSvg}
       </svg>
       <div class="chart-legend">
-        <span><i class="dot" style="background:var(--accent-blue)"></i>${metricMode === "wall" ? "墙插估算功耗" : "整机功耗 (PSTR)"}</span>
+        <span><i class="dot" style="background:var(--accent-blue)"></i>${metricMode === "wall" ? "墙插估算功耗" : "整机功耗"}</span>
         <span><i class="dot" style="background:var(--accent-purple)"></i>GPU 功耗</span>
       </div>
     </div>
@@ -364,13 +386,13 @@ function renderStackedBarChart(
     activeSec: number;
     sleepSec: number;
     highlight?: boolean;
+    date?: string;
     tipTitle: string;
   }>,
   avgRefWh?: number
 ): string {
-  const W = 720;
-  const H = 190;
-  const padL = 48;
+  const { W, H } = chartSize();
+  const padL = 53;
   const padR = 14;
   const padT = 16;
   const padB = 26;
@@ -384,7 +406,7 @@ function renderStackedBarChart(
     .map((t) => {
       const y = padT + plotH * (1 - t);
       const val = maxWh * t;
-      const lbl = val >= 100 ? `${val.toFixed(0)}` : val >= 10 ? `${val.toFixed(1)}` : `${val.toFixed(2)}`;
+      const lbl = Number(val.toFixed(val >= 100 ? 0 : val >= 10 ? 1 : 2));
       return `
         <line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" class="grid-line"/>
         <text x="${padL - 8}" y="${(y + 3.5).toFixed(1)}" class="axis-label" text-anchor="end">${lbl}Wh</text>
@@ -393,7 +415,7 @@ function renderStackedBarChart(
     .join("");
 
   const slotW = plotW / Math.max(1, items.length);
-  const barW = Math.max(8, Math.min(44, slotW * 0.62));
+  const barW = Math.min(52, slotW * 0.66);
   const barsSvg = items
     .map((it, i) => {
       const cx = padL + (i + 0.5) * slotW;
@@ -404,7 +426,8 @@ function renderStackedBarChart(
       const actY = padT + plotH - actH;
       const slpY = actY - slpH;
       const fillAct = it.highlight ? "var(--accent-green)" : "var(--accent-blue)";
-      const showLabel = items.length <= 10 || i % 3 === 0 || i === items.length - 1;
+      const showLabel = items.length <= 10 || i % (W < 370 ? 4 : 3) === 0;
+      const label = it.date && W < 500 ? "周" + it.label.slice(-1) : it.label;
 
       let tip = `${it.tipTitle} · 暂无采样数据`;
       if (it.activeSec > 0 || it.sleepSec > 0) {
@@ -421,8 +444,9 @@ function renderStackedBarChart(
       return `
         ${actH > 0 ? `<rect x="${x.toFixed(1)}" y="${actY.toFixed(1)}" width="${barW.toFixed(1)}" height="${actH.toFixed(1)}" rx="${slpH > 0 ? 1.5 : 3.5}" fill="${fillAct}" fill-opacity="0.86"/>` : ""}
         ${slpH > 0 ? `<rect x="${x.toFixed(1)}" y="${slpY.toFixed(1)}" width="${barW.toFixed(1)}" height="${slpH.toFixed(1)}" rx="3" fill="var(--accent-purple)" fill-opacity="0.82"/>` : ""}
-        ${showLabel ? `<text x="${cx.toFixed(1)}" y="${H - 6}" class="axis-label" text-anchor="middle">${esc(it.label)}</text>` : ""}
-        <rect class="chart-hit" x="${(padL + i * slotW).toFixed(1)}" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH}" data-tip="${esc(tip)}"/>
+        ${showLabel ? `<text x="${cx.toFixed(1)}" y="${H - 6}" class="axis-label" text-anchor="middle">${esc(label)}</text>` : ""}
+        <rect class="chart-hit" x="${(padL + i * slotW).toFixed(1)}" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH}" data-tip="${esc(tip)}"
+          ${it.date ? `data-history-date="${it.date}" role="button" tabindex="0" aria-label="${esc(tip)}，查看详情"` : ""}/>
       `;
     })
     .join("");
@@ -431,8 +455,7 @@ function renderStackedBarChart(
   if (avgRefWh && avgRefWh > 0) {
     const ry = padT + plotH - (avgRefWh / maxWh) * plotH;
     refSvg = `
-      <line x1="${padL}" y1="${ry.toFixed(1)}" x2="${W - padR}" y2="${ry.toFixed(1)}" stroke="var(--accent-amber)" stroke-width="1.3" stroke-dasharray="4 4"/>
-      <text x="${W - padR - 4}" y="${Math.max(padT + 10, ry - 4).toFixed(1)}" class="axis-label" fill="var(--accent-amber)" text-anchor="end">日均 ${avgRefWh.toFixed(1)} Wh</text>
+      <line x1="${padL}" y1="${ry.toFixed(1)}" x2="${W - padR}" y2="${ry.toFixed(1)}" stroke="var(--accent-amber)" stroke-width="1.3" stroke-dasharray="4 4" pointer-events="none"/>
     `;
   }
 
@@ -445,10 +468,79 @@ function renderStackedBarChart(
       </svg>
       <div class="chart-legend">
         <span><i class="dot" style="background:var(--accent-blue)"></i>运行能耗</span>
-        <span><i class="dot" style="background:var(--accent-purple)"></i>休眠能耗 (PMU 硬件实测)</span>
+        <span><i class="dot" style="background:var(--accent-purple)"></i>休眠能耗</span>
+        ${refSvg ? `<span class="average-legend">日均 ${avgRefWh?.toFixed(1)} Wh</span>` : ""}
       </div>
     </div>
   `;
+}
+
+function renderHourlyChart(hours: HourlyPoint[], title: string, highlightNow = false): string {
+  const wall = metricMode === "wall";
+  const currentHour = new Date().getHours();
+  return renderStackedBarChart(
+    hours.map(h => ({
+      label: h.label.slice(0, 2),
+      activeWh: wall ? h.wall_active_wh : h.active_wh,
+      sleepWh: wall ? h.wall_sleep_wh : h.sleep_wh,
+      activeAvgW: wall ? h.wall_avg_w : h.avg_w,
+      sleepAvgW: wall ? h.wall_sleep_avg_w : h.sleep_avg_w,
+      peakW: h.peak_w,
+      activeSec: h.active_sec,
+      sleepSec: h.sleep_sec,
+      highlight: highlightNow && h.hour === currentHour,
+      tipTitle: `${title} ${h.label}`,
+    }))
+  );
+}
+
+function renderHistory(): string {
+  if (historyError) {
+    return `<div class="error-shell" role="alert">${esc(historyError)}
+      <button class="chip-btn" id="history-retry">重新加载</button></div>`;
+  }
+  const h = historyData;
+  if (!h) {
+    return `<div class="loading-shell" role="status"><div class="spinner"></div>正在读取历史记录…</div>`;
+  }
+  const wall = metricMode === "wall";
+  const day = h.day;
+  const total = wall ? day.wall_total_wh : day.total_wh;
+  const cost = wall ? day.wall_cost_cny : day.cost_cny;
+  const weekday = "一二三四五六日"[(h.first_weekday + Number(day.date.slice(-2)) - 1) % 7];
+  const breakdown = (label: string, wh: number, avg: number, sec: number) => `
+    <div class="day-row">
+      <span>${label}</span>
+      ${sec > 0 ? `<b>${wh.toFixed(2)} Wh</b><span>${fmtDuration(sec)}</span><span>均 ${avg.toFixed(2)} W</span>` : "<span>暂无记录</span>"}
+    </div>`;
+  return `
+    <div class="history-layout" aria-busy="false">
+      ${renderCalendar(h, day.date, wall)}
+      <section class="panel day-detail" aria-label="当日耗电明细" aria-live="polite">
+        <div class="panel-head">
+          <div class="panel-title">${icon("calendar")}${day.date} · 周${weekday}</div>
+          ${day.has_data ? `<span class="kpi-badge">已记录 ${fmtDuration(day.active_sec + day.sleep_sec)}</span>` : ""}
+        </div>
+        ${day.has_data ? `
+          <div class="day-total">
+            <strong>${total.toFixed(2)} <small>Wh</small></strong>
+            <span>${(total / 1000).toFixed(5)} 度</span>
+            <span>预估电费 <b>${fmtCost(cost)}</b></span>
+          </div>
+          <div class="day-breakdown">
+            ${breakdown("运行", wall ? day.wall_active_wh : day.active_wh, wall ? day.wall_active_avg_w : day.active_avg_w, day.active_sec)}
+            ${breakdown("休眠", wall ? day.wall_sleep_wh : day.sleep_wh, wall ? day.wall_sleep_avg_w : day.sleep_avg_w, day.sleep_sec)}
+          </div>
+          <div class="panel-head">
+            <div class="panel-title">${icon("week")}分时耗电量</div>
+            ${day.active_sec > 0 ? `<span class="chart-tip">整机峰值 ${day.peak_w.toFixed(1)} W</span>` : ""}
+          </div>
+          ${renderHourlyChart(h.hourly, day.date.slice(5))}
+          <div id="chart-tooltip" class="chart-tip">悬停查看每小时的运行和休眠耗电量</div>
+        ` : `<div class="day-empty">这一天没有采集记录</div>`}
+      </section>
+    </div>
+    <footer class="footnote">按本机时间统计，日均只计算有记录的日期。电费按当前电价估算，未采集的时段不计入耗电量。</footer>`;
 }
 
 function renderMiniAppHistory(hist: AppHistory | undefined): string {
@@ -487,16 +579,16 @@ function render(): void {
   const root = document.getElementById("root");
   if (!root) return;
 
-  if (!data) {
+  if (!data && !summaryError) {
     root.innerHTML = `<div class="loading-shell"><div class="spinner"></div><div>正在读取 Mac 硬件能耗数据...</div></div>`;
     return;
   }
 
-  if (data.error) {
+  if (!data || data.error) {
     root.innerHTML = `
       <div class="error-shell">
         <div class="error-title">无法读取能耗数据库</div>
-        <div class="error-desc">${esc(data.error)}</div>
+        <div class="error-desc">${esc(data?.error || summaryError)}</div>
         <button class="chip-btn accent" id="btn-retry">重新检查</button>
       </div>
     `;
@@ -505,6 +597,101 @@ function render(): void {
   }
 
   const m = data.machine;
+  const statusDot = m.daemon_alive
+    ? `<span class="status-pill ok" title="后台每 ${m.interval_sec} 秒采样一次"><i></i>采集中</span>`
+    : `<span class="status-pill warn" title="上次采样距今 ${m.last_sample_age_sec} 秒"><i></i>采集暂停</span>`;
+  const priceControl = editingPrice
+    ? `<form id="price-form" class="price-form" title="按 Esc 取消修改">
+         <span>¥</span>
+         <input id="price-input" type="number" aria-label="每度电价" step="0.01" min="0" max="20" value="${pricePerKwh.toFixed(2)}" />
+         <span>/度</span>
+         <button type="submit" class="btn-xs primary">保存</button>
+       </form>`
+    : `<button id="btn-price" class="chip-btn" title="点击修改电价">¥${pricePerKwh.toFixed(2)}/度</button>`;
+
+  root.innerHTML = `
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand-group">
+          <div class="brand-mark" aria-hidden="true"></div>
+          <div>
+            <div class="brand-title">Mac 能耗监控</div>
+            <div class="brand-sub">${esc(m.cpu_brand)} · ${esc(m.model)}</div>
+          </div>
+          ${view === "overview" ? statusDot : ""}
+        </div>
+        <div class="controls">
+          ${view === "overview" ? `<button id="btn-auto" class="chip-btn" aria-pressed="${autoRefresh}" title="切换每 5 秒自动刷新">
+            <span class="toggle"></span><span class="auto-label">自动刷新</span>${autoRefresh ? "5s" : "关"}
+          </button>` : ""}
+          <button id="btn-refresh" class="chip-btn" title="立即刷新" aria-label="立即刷新">${icon("refresh")}${view === "history" ? "刷新记录" : ""}</button>
+          ${view === "overview" && canSendMessage ? `<button id="btn-ask-ai" class="chip-btn accent" aria-label="AI 诊断">${icon("spark")}<span>AI 诊断</span></button>` : ""}
+        </div>
+      </header>
+      <div class="view-bar">
+        <nav aria-label="查看能耗">
+          <button data-view="overview" aria-pressed="${view === "overview"}">${icon("wave")}能耗概览</button>
+          <button data-view="history" aria-pressed="${view === "history"}">${icon("calendar")}历史日历</button>
+        </nav>
+        <div class="controls">
+          <div class="seg" role="group" aria-label="功耗口径">
+            <button class="seg-btn ${metricMode === "system" ? "active" : ""}" data-metric="system" title="AppleSMC PSTR 整机直流功耗">整机</button>
+            <button class="seg-btn ${metricMode === "wall" ? "active" : ""}" data-metric="wall" title="含电源转换效率损耗的墙插估算">墙插</button>
+          </div>
+          ${priceControl}
+        </div>
+      </div>
+      ${summaryError && view === "overview" ? `<div role="alert" class="notice">${esc(summaryError)}</div>` : ""}
+      ${view === "history" ? renderHistory() : renderOverview(data)}
+    </div>
+  `;
+
+  bindEvents();
+}
+
+function renderAppRows(apps: AppItem[]): string {
+  const q = searchQuery.trim().toLowerCase();
+  const filteredApps = apps.filter(
+    (a) => !q || a.app_name.toLowerCase().includes(q)
+  );
+  const maxShare = Math.max(1, ...filteredApps.map((a) => a.share_pct));
+
+  if (!filteredApps.length) {
+    return `<div class="empty-row">${q ? "没有匹配的软件" : "暂无软件能耗记录"}</div>`;
+  }
+  return filteredApps.map((a, idx) => {
+    const isExp = expandedApp === a.app_name;
+    const barW = Math.max(2, Math.min(100, (a.share_pct / maxShare) * 100));
+    const primaryMetric =
+      appRange === "realtime"
+        ? `<div class="cell-strong">${a.est_system_w.toFixed(2)} W</div><div class="cell-sub">芯片 ${fmtHwPower(a.hw_power_w)}</div>`
+        : `<div class="cell-strong">${a.est_system_wh.toFixed(2)} Wh</div><div class="cell-sub">均 ${a.est_system_w.toFixed(2)} W · 芯片 ${fmtHwEnergy(a.hw_energy_wh)}</div>`;
+    const metaLine =
+      appRange === "realtime"
+        ? `${a.proc_count} 进程 · CPU ${a.cpu_pct.toFixed(1)}% · ${Math.round(a.mem_mb)} MB`
+        : `${a.proc_count > 0 ? `${a.proc_count} 进程 · ` : ""}均 CPU ${a.cpu_pct.toFixed(1)}% · ${fmtDuration(a.active_sec)}`;
+    return `
+      <div class="app-row ${isExp ? "expanded" : ""}" role="button" tabindex="0" aria-expanded="${isExp}" data-app="${esc(a.app_name)}">
+        <div class="app-row-main">
+          <div class="app-rank">${idx + 1}</div>
+          <div class="app-info">
+            <div class="app-name-line">
+              <span class="app-name" title="${esc(a.bundle_path || a.app_name)}">${esc(a.app_name)}</span>
+              <span class="app-share">${a.share_pct.toFixed(1)}%</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill" style="width:${barW.toFixed(1)}%"></div></div>
+            <div class="app-meta">${esc(metaLine)}</div>
+          </div>
+          <div class="app-metrics">${primaryMetric}</div>
+          ${icon("right")}
+        </div>
+        ${isExp ? `<div class="app-detail">${renderMiniAppHistory(appHistoryCache.get(a.app_name))}</div>` : ""}
+      </div>
+    `;
+  }).join("");
+}
+
+function renderOverview(data: PowerSummary): string {
   const rt = data.realtime;
   const td = data.today;
   const wk = data.week;
@@ -527,31 +714,15 @@ function render(): void {
   const weekDailyAvgWh = isWall ? wk.wall_daily_avg_wh : wk.daily_avg_wh;
   const weekCost = isWall ? wk.wall_cost_cny : wk.cost_cny;
 
-  const todayFmt = fmtEnergy(todayTotalWh);
-  const weekFmt = fmtEnergy(weekTotalWh);
-
-  const curHour = new Date().getHours();
   let chartHtml = "";
   if (chartTab === "realtime") {
     chartHtml = renderRealtimeChart(data.realtime_series);
   } else if (chartTab === "hourly") {
-    chartHtml = renderStackedBarChart(
-      data.today_hourly.map((h) => ({
-        label: `${String(h.hour).padStart(2, "0")}`,
-        activeWh: isWall ? h.wall_active_wh : h.active_wh,
-        sleepWh: isWall ? h.wall_sleep_wh : h.sleep_wh,
-        activeAvgW: isWall ? h.wall_avg_w : h.avg_w,
-        sleepAvgW: isWall ? h.wall_sleep_avg_w : h.sleep_avg_w,
-        peakW: h.peak_w,
-        activeSec: h.active_sec,
-        sleepSec: h.sleep_sec,
-        highlight: h.hour === curHour,
-        tipTitle: `今日 ${h.label}`,
-      }))
-    );
+    chartHtml = renderHourlyChart(data.today_hourly, "今日", true);
   } else {
     chartHtml = renderStackedBarChart(
       data.daily_series.map((d, idx) => ({
+        date: d.date,
         label: `${d.label} ${d.weekday.replace("周", "")}`,
         activeWh: isWall ? d.wall_active_wh : d.active_wh,
         sleepWh: isWall ? d.wall_sleep_wh : d.sleep_wh,
@@ -567,84 +738,23 @@ function render(): void {
     );
   }
 
-  const q = searchQuery.trim().toLowerCase();
-  const filteredApps = (data.apps || []).filter(
-    (a) => !q || a.app_name.toLowerCase().includes(q)
-  );
-  const maxShare = Math.max(1, ...filteredApps.map((a) => a.share_pct));
-
-  const appsRowsHtml =
-    filteredApps.length === 0
-      ? `<div class="empty-row">暂无匹配的软件能耗记录</div>`
-      : filteredApps
-          .map((a, idx) => {
-            const isExp = expandedApp === a.app_name;
-            const barW = Math.max(2, Math.min(100, (a.share_pct / maxShare) * 100));
-            const primaryMetric =
-              appRange === "realtime"
-                ? `<div class="cell-strong">${a.est_system_w.toFixed(2)} W</div><div class="cell-sub">芯片 ${fmtHwPower(a.hw_power_w)}</div>`
-                : `<div class="cell-strong">${a.est_system_wh.toFixed(2)} Wh</div><div class="cell-sub">均 ${a.est_system_w.toFixed(2)} W · 芯片 ${fmtHwEnergy(a.hw_energy_wh)}</div>`;
-            const metaLine =
-              appRange === "realtime"
-                ? `${a.proc_count} 进程 · CPU ${a.cpu_pct.toFixed(1)}% · ${Math.round(a.mem_mb)} MB`
-                : `${a.proc_count > 0 ? `${a.proc_count} 进程 · ` : ""}均 CPU ${a.cpu_pct.toFixed(1)}% · ${fmtDuration(a.active_sec)}`;
-            return `
-              <div class="app-row ${isExp ? "expanded" : ""}" data-app="${esc(a.app_name)}">
-                <div class="app-row-main">
-                  <div class="app-rank">${idx + 1}</div>
-                  <div class="app-info">
-                    <div class="app-name-line">
-                      <span class="app-name" title="${esc(a.bundle_path || a.app_name)}">${esc(a.app_name)}</span>
-                      <span class="app-share">${a.share_pct.toFixed(1)}%</span>
-                    </div>
-                    <div class="bar-track"><div class="bar-fill" style="width:${barW.toFixed(1)}%"></div></div>
-                    <div class="app-meta">${esc(metaLine)}</div>
-                  </div>
-                  <div class="app-metrics">${primaryMetric}</div>
-                </div>
-                ${isExp ? `<div class="app-detail">${renderMiniAppHistory(appHistoryCache.get(a.app_name))}</div>` : ""}
-              </div>
-            `;
-          })
-          .join("");
+  const appsRowsHtml = renderAppRows(data.apps);
 
   const topApp = data.top_app;
   const topAppMain = topApp ? topApp.app_name : "—";
-  const topAppSub = topApp
-    ? appRange === "realtime"
-      ? `折算 ${topApp.est_system_w.toFixed(2)} W · 占 ${topApp.share_pct.toFixed(1)}%`
-      : `折算 ${topApp.est_system_wh.toFixed(2)} Wh · 占 ${topApp.share_pct.toFixed(1)}%`
-    : "等待采样中";
-
-  const statusDot = m.daemon_alive
-    ? `<span class="status-pill ok"><i class="sdot"></i>后台采集中 · ${m.interval_sec}s</span>`
-    : `<span class="status-pill warn"><i class="sdot"></i>已暂停 (${m.last_sample_age_sec}s 前)</span>`;
-
-  const priceControl = editingPrice
-    ? `<form id="price-form" class="price-form">
-         <span>¥</span>
-         <input id="price-input" type="number" step="0.01" min="0" max="20" value="${pricePerKwh.toFixed(2)}" />
-         <span>/度</span>
-         <button type="submit" class="btn-xs primary">保存</button>
-       </form>`
-    : `<button id="btn-price" class="chip-btn" title="点击修改电价">电价 ¥${pricePerKwh.toFixed(2)}/度</button>`;
-
-  const todaySleepLine =
-    td.sleep_sec > 0
-      ? `<div class="kpi-sleep"><span class="sleep-tag">休眠</span> 均 <b>${todaySlpAvgW.toFixed(2)} W</b> · ${todaySlpWh.toFixed(2)} Wh · ${fmtDuration(td.sleep_sec)}</div>`
-      : `<div class="kpi-sleep muted"><span class="sleep-tag dim">休眠</span> 今日暂无休眠记录</div>`;
-
-  const weekSleepLine =
-    wk.sleep_sec > 0
-      ? `<div class="kpi-sleep"><span class="sleep-tag">休眠</span> 周均 <b>${weekSlpAvgW.toFixed(2)} W</b> · ${weekSlpWh.toFixed(2)} Wh · ${fmtDuration(wk.sleep_sec)}</div>`
-      : `<div class="kpi-sleep muted"><span class="sleep-tag dim">休眠</span> 本周期暂无休眠记录</div>`;
+  const rangeLabel = appRange === "realtime" ? "实时" : appRange === "today" ? "今日" : weekMode === "7d" ? "近 7 天" : "本周";
+  const energyLine = (label: string, wh: number, avg: number, sec: number) =>
+    `<div class="kpi-line" title="${label}时长 ${fmtDuration(sec)}">
+      <span>${label}</span>
+      ${sec > 0 ? `<b>${wh.toFixed(1)} Wh</b><span class="kpi-duration">${fmtDuration(sec)}</span><span>均 ${avg.toFixed(1)} W</span>` : "<span>暂无记录</span>"}
+    </div>`;
 
   const sleepPanelHtml =
     data.sleep_sessions && data.sleep_sessions.length > 0
       ? `
-      <section class="panel">
+      <section class="panel sleep-panel">
         <div class="panel-head">
-          <div class="panel-title">近期休眠功耗记录（独立统计，不摊入运行均值）</div>
+          <div class="panel-title">${icon("sleep")}近期休眠</div>
           <span class="kpi-badge">${data.sleep_sessions.length} 次</span>
         </div>
         <div class="sleep-list">
@@ -656,7 +766,7 @@ function render(): void {
                 <div class="sleep-row">
                   <span class="sleep-time">${esc(s.start_label)} → ${esc(s.end_label)}</span>
                   <span class="sleep-dur">${fmtDuration(s.duration_sec)}</span>
-                  <span class="sleep-val"><b>${sAvg.toFixed(2)} W</b> · ${sWh.toFixed(2)} Wh</span>
+                  <span class="sleep-val"><b>${sWh.toFixed(2)} Wh</b> · 平均 ${sAvg.toFixed(2)} W</span>
                 </div>
               `;
             })
@@ -665,122 +775,131 @@ function render(): void {
       </section>`
       : "";
 
-  root.innerHTML = `
-    <div class="shell">
-      <header class="topbar">
-        <div class="brand">
-          <div class="brand-title">Mac 能耗监控</div>
-          <div class="brand-sub">${esc(m.cpu_brand)} · ${esc(m.model)}</div>
-        </div>
-        <div class="controls">
-          ${statusDot}
-          <div class="seg" role="group" aria-label="功耗口径">
-            <button class="seg-btn ${metricMode === "system" ? "active" : ""}" data-metric="system" title="AppleSMC PSTR 整机直流功耗">整机</button>
-            <button class="seg-btn ${metricMode === "wall" ? "active" : ""}" data-metric="wall" title="含电源转换效率损耗的墙插估算">墙插</button>
-          </div>
-          ${priceControl}
-          <button id="btn-auto" class="chip-btn ${autoRefresh ? "active" : ""}" title="切换 5 秒自动刷新">${autoRefresh ? "自动刷新: 开" : "自动刷新: 关"}</button>
-          <button id="btn-refresh" class="chip-btn" title="立即刷新">↻</button>
-          ${canSendMessage ? `<button id="btn-ask-ai" class="chip-btn accent">AI 诊断</button>` : ""}
-        </div>
-      </header>
-
+  return `
       <section class="kpi-grid">
-        <div class="kpi-card">
+        <div class="kpi-card live">
           <div class="kpi-head">
-            <span>实时功耗</span>
-            <span class="kpi-badge">${isWall ? "墙插估算" : "整机 PSTR"}</span>
+            <span>${icon("bolt")}实时功耗</span>
+            <span class="kpi-tag">${isWall ? "墙插估算" : "整机"}</span>
           </div>
-          <div class="kpi-value" style="color:${fmtPowerColor(curW)}">${curW.toFixed(1)} <small>W</small></div>
-          <div class="kpi-foot">
-            <span>GPU <b>${rt.gpu_w.toFixed(2)}W</b></span>
-            <span>SoC <b>${rt.soc_w.toFixed(1)}W</b></span>
-            <span>温度 <b>${rt.cpu_temp_c.toFixed(1)}°C</b></span>
-          </div>
+          <div class="kpi-value" style="color:${fmtPowerColor(curW)}">${rt.ts ? `${curW.toFixed(1)} <small>W</small>` : "—"}</div>
+          <div class="kpi-line"><span>SoC</span><b>${rt.soc_w.toFixed(1)} W</b><span>${rt.cpu_temp_c.toFixed(1)} °C</span></div>
+          <div class="kpi-line"><span>GPU</span><b>${rt.gpu_w.toFixed(2)} W</b></div>
         </div>
 
-        <div class="kpi-card">
+        <div class="kpi-card today">
           <div class="kpi-head">
-            <span>今日能耗</span>
-            <span class="kpi-badge">${td.date} · ${fmtCost(todayCost)}</span>
+            <span title="${td.date}">${icon("today")}今日能耗</span>
+            <span class="kpi-tag">${fmtCost(todayCost)}</span>
           </div>
-          <div class="kpi-value">${todayFmt.main}</div>
-          <div class="kpi-foot">
-            <span>运行均 <b>${todayActAvgW.toFixed(1)} W</b></span>
-            <span>${todayActWh.toFixed(1)}Wh · ${fmtDuration(td.active_sec)}</span>
-          </div>
-          ${todaySleepLine}
+          <div class="kpi-value">${td.has_data ? energyValue(todayTotalWh) : "—"}</div>
+          ${energyLine("运行", todayActWh, todayActAvgW, td.active_sec)}
+          ${energyLine("休眠", todaySlpWh, todaySlpAvgW, td.sleep_sec)}
         </div>
 
-        <div class="kpi-card">
+        <div class="kpi-card week">
           <div class="kpi-head">
-            <span>${weekMode === "7d" ? "近 7 天能耗" : "自然周能耗"}</span>
-            <button id="btn-week-mode" class="mini-switch" title="切换近7天 / 自然周">${weekMode === "7d" ? "切自然周" : "切近7天"}</button>
+            <button id="btn-week-mode" aria-label="切换近 7 天和自然周" title="切换近 7 天和自然周">${icon("week")}${weekMode === "7d" ? "近 7 天" : "自然周"}${icon("switch")}</button>
+            <span class="kpi-tag">${fmtCost(weekCost)}</span>
           </div>
-          <div class="kpi-value">${weekFmt.main}</div>
-          <div class="kpi-foot">
-            <span>运行周均 <b>${weekActAvgW.toFixed(1)} W</b></span>
-            <span>${weekActWh.toFixed(1)}Wh · ${fmtCost(weekCost)}</span>
-          </div>
-          ${weekSleepLine}
+          <div class="kpi-value">${wk.days_recorded ? energyValue(weekTotalWh) : "—"}</div>
+          ${energyLine("运行", weekActWh, weekActAvgW, wk.active_sec)}
+          ${energyLine("休眠", weekSlpWh, weekSlpAvgW, wk.sleep_sec)}
         </div>
 
-        <div class="kpi-card clickable" id="kpi-top-app" title="点击定位并展开详情">
-          <div class="kpi-head">
-            <span>耗电榜首</span>
-            <span class="kpi-badge">${appRange === "realtime" ? "实时" : appRange === "today" ? "今日" : "本周"}</span>
-          </div>
-          <div class="kpi-value small-val" title="${esc(topAppMain)}">${esc(topAppMain)}</div>
-          <div class="kpi-foot">
-            <span>${esc(topAppSub)}</span>
-          </div>
-          <div class="kpi-sleep muted">仅统计运行期间软件能耗</div>
-        </div>
+        <button class="kpi-card top-app" id="kpi-top-app" title="查看软件能耗明细">
+          <span class="kpi-head"><span>${icon("app")}耗电榜首</span><span class="kpi-tag">${rangeLabel}</span></span>
+          <span class="kpi-value app-title" title="${esc(topAppMain)}">${esc(topAppMain)}</span>
+          ${topApp ? `
+            <span class="kpi-line"><span>折算</span><b>${appRange === "realtime" ? topApp.est_system_w.toFixed(2) + " W" : topApp.est_system_wh.toFixed(2) + " Wh"}</b></span>
+            <span class="kpi-line"><span>占比</span><b>${topApp.share_pct.toFixed(1)}%</b>${icon("right")}</span>
+          ` : '<span class="kpi-line">暂无软件记录</span>'}
+        </button>
       </section>
 
-      <section class="panel">
+      <section class="panel trend-panel">
         <div class="panel-head">
-          <div class="seg">
-            <button class="seg-btn ${chartTab === "realtime" ? "active" : ""}" data-chart="realtime">实时波形 (15m)</button>
-            <button class="seg-btn ${chartTab === "hourly" ? "active" : ""}" data-chart="hourly">今日分时 (24h)</button>
-            <button class="seg-btn ${chartTab === "daily" ? "active" : ""}" data-chart="daily">${weekMode === "7d" ? "近 7 天趋势" : "本周每日趋势"}</button>
+          <div class="panel-title">${icon("wave")}${chartTab === "realtime" ? "功耗趋势" : "耗电趋势"}</div>
+          <div class="seg" role="group" aria-label="图表范围">
+            <button class="seg-btn ${chartTab === "realtime" ? "active" : ""}" data-chart="realtime">近 15 分钟</button>
+            <button class="seg-btn ${chartTab === "hourly" ? "active" : ""}" data-chart="hourly">今日分时</button>
+            <button class="seg-btn ${chartTab === "daily" ? "active" : ""}" data-chart="daily">${weekMode === "7d" ? "近 7 天" : "本周"}</button>
           </div>
-          <div id="chart-tooltip" class="chart-tip">悬停图表查看运行 / 休眠精确数值</div>
         </div>
         ${chartHtml}
+        <div id="chart-tooltip" class="chart-tip">${chartTab === "daily" ? "点击柱形查看当日明细" : chartTab === "hourly" ? "悬停查看分时耗电量" : "悬停查看采样值"}</div>
       </section>
 
-      ${sleepPanelHtml}
-
-      <section class="panel">
-        <div class="panel-head wrap">
-          <div class="panel-title-group">
-            <div class="panel-title">软件能耗排行</div>
-            <div class="seg">
-              <button class="seg-btn ${appRange === "realtime" ? "active" : ""}" data-apprange="realtime">实时</button>
-              <button class="seg-btn ${appRange === "today" ? "active" : ""}" data-apprange="today">今日</button>
-              <button class="seg-btn ${appRange === "week" ? "active" : ""}" data-apprange="week">本周</button>
+      <div class="overview-lower ${sleepPanelHtml ? "with-sleep" : ""}">
+        <section class="panel app-panel">
+          <div class="panel-head">
+            <div class="panel-title-group">
+              <div class="panel-title">${icon("app")}软件能耗排行</div>
+              <div class="seg" role="group" aria-label="软件排行范围">
+                <button class="seg-btn ${appRange === "realtime" ? "active" : ""}" data-apprange="realtime">实时</button>
+                <button class="seg-btn ${appRange === "today" ? "active" : ""}" data-apprange="today">今日</button>
+                <button class="seg-btn ${appRange === "week" ? "active" : ""}" data-apprange="week">${weekMode === "7d" ? "近 7 天" : "本周"}</button>
+              </div>
             </div>
+            <label class="search-box">${icon("search")}<input id="app-search" type="search" aria-label="筛选软件" placeholder="筛选软件" value="${esc(searchQuery)}" /></label>
           </div>
-          <input id="app-search" class="search-input" type="search" placeholder="筛选软件..." value="${esc(searchQuery)}" />
-        </div>
-        <div class="app-list">${appsRowsHtml}</div>
-      </section>
+          <div class="app-list">${appsRowsHtml}</div>
+        </section>
+        ${sleepPanelHtml}
+      </div>
 
       <footer class="footnote">
-        口径说明：实时整机功耗来自 AppleSMC <code>PSTR</code>，GPU 来自 <code>IOReport</code>，休眠期间能耗由 Apple Silicon 硬件 PMU 微瓦时累加器自动记录，并与运行平均功耗严格分开统计（总能耗与电费包含运行+休眠）。软件能耗基于内核 <code>rusage_info_v6</code> 硬件能量计数器并自动归并子进程。
+        整机功耗来自 AppleSMC PSTR，GPU 来自 IOReport。休眠能耗由 PMU 记录，单独计算均值。软件排行按运行期的芯片能耗折算整机用电。
       </footer>
-    </div>
   `;
+}
 
-  bindEvents();
+function activateOnKey(event: KeyboardEvent): void {
+  if (event.key === "Enter" || event.key === " ") {
+    event.preventDefault();
+    (event.target as Element).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  }
+}
+
+function bindHistoryEvents(): void {
+  const h = historyData;
+  document.getElementById("history-retry")?.addEventListener("click", () => loadHistory(historyQuery));
+  if (!h) return;
+  document.querySelectorAll<HTMLButtonElement>("[data-date]").forEach(btn => {
+    btn.addEventListener("click", () => loadHistory({ date: btn.dataset.date }));
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-shift]").forEach(btn => {
+    btn.addEventListener("click", () => loadHistory({ month: shiftMonth(h.month, Number(btn.dataset.shift)) }));
+  });
+  const year = document.querySelector<HTMLSelectElement>("#cal-year");
+  const month = document.querySelector<HTMLSelectElement>("#cal-month");
+  const changeMonth = () => {
+    const target = `${year?.value}-${month?.value}`;
+    const latest = h.today.slice(0, 7);
+    loadHistory({ month: target > latest ? latest : target });
+  };
+  year?.addEventListener("change", changeMonth);
+  month?.addEventListener("change", changeMonth);
+  document.getElementById("cal-today")?.addEventListener("click", () => loadHistory({ date: h.today }));
 }
 
 function bindEvents(): void {
+  if (view === "history") bindHistoryEvents();
+  document.querySelectorAll<HTMLButtonElement>("[data-view]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      if (view === btn.dataset.view) return;
+      view = btn.dataset.view as "overview" | "history";
+      editingPrice = false;
+      render();
+      refreshNow();
+    });
+  });
+
   document.querySelectorAll<HTMLButtonElement>("[data-metric]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const m = btn.dataset.metric as "system" | "wall";
       if (m === metricMode) return;
+      ++summaryRequest;
       metricMode = m;
       render();
       await saveSettings({ metric_mode: m });
@@ -862,41 +981,59 @@ function bindEvents(): void {
     }
   });
 
-  const searchEl = document.getElementById("app-search") as HTMLInputElement | null;
+  document.getElementById("price-input")?.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      editingPrice = false;
+      render();
+      document.getElementById("btn-price")?.focus();
+    }
+  });
+
+  const searchEl = document.querySelector<HTMLInputElement>("#app-search");
+  const list = document.querySelector<HTMLElement>(".app-list");
   searchEl?.addEventListener("input", () => {
     searchQuery = searchEl.value;
-    const pos = searchEl.selectionStart || searchQuery.length;
-    render();
-    const nextEl = document.getElementById("app-search") as HTMLInputElement | null;
-    if (nextEl) {
-      nextEl.focus();
-      nextEl.setSelectionRange(pos, pos);
-    }
+    if (list && data) list.innerHTML = renderAppRows(data.apps);
+  });
+  list?.addEventListener("keydown", activateOnKey);
+  list?.addEventListener("click", event => {
+    const row = (event.target as Element).closest<HTMLElement>(".app-row");
+    if (row?.dataset.app) toggleAppDetail(row.dataset.app);
   });
 
   document.getElementById("kpi-top-app")?.addEventListener("click", () => {
     if (!data?.top_app) return;
+    searchQuery = "";
+    expandedApp = null;
     toggleAppDetail(data.top_app.app_name);
-  });
-
-  document.querySelectorAll<HTMLElement>(".app-row").forEach((row) => {
-    row.addEventListener("click", () => {
-      const name = row.dataset.app;
-      if (name) toggleAppDetail(name);
-    });
+    document.querySelector(".app-row.expanded")?.scrollIntoView({ block: "nearest" });
   });
 
   const tipEl = document.getElementById("chart-tooltip");
+  const defaultTip = tipEl?.textContent || "";
   const hoverDot = document.getElementById("hover-dot");
+  document.querySelector(".chart-svg")?.addEventListener("mouseleave", () => {
+    if (tipEl) tipEl.textContent = defaultTip;
+    if (hoverDot) hoverDot.style.display = "none";
+  });
   document.querySelectorAll<SVGRectElement>(".chart-hit").forEach((rect) => {
-    rect.addEventListener("mouseenter", () => {
+    if (rect.dataset.historyDate) {
+      rect.addEventListener("keydown", activateOnKey);
+      rect.addEventListener("click", () => {
+        view = "history";
+        loadHistory({ date: rect.dataset.historyDate });
+      });
+    }
+    const showPoint = () => {
       if (tipEl && rect.dataset.tip) tipEl.textContent = rect.dataset.tip;
       if (hoverDot && rect.dataset.x && rect.dataset.y) {
         hoverDot.setAttribute("cx", rect.dataset.x);
         hoverDot.setAttribute("cy", rect.dataset.y);
         hoverDot.style.display = "block";
       }
-    });
+    };
+    rect.addEventListener("mouseenter", showPoint);
+    rect.addEventListener("focus", showPoint);
   });
 }
 
@@ -916,7 +1053,7 @@ async function toggleAppDetail(name: string): Promise<void> {
     const hist = (res.structuredContent as unknown as AppHistory) || undefined;
     if (hist && hist.app_name) {
       appHistoryCache.set(name, hist);
-      if (expandedApp === name) render();
+      if (expandedApp === name && view === "overview") render();
     }
   } catch {
     // ignore
@@ -934,31 +1071,65 @@ async function saveSettings(patch: Record<string, unknown>): Promise<void> {
   }
 }
 
+async function loadHistory(query: HistoryQuery): Promise<void> {
+  const request = ++historyRequest;
+  historyQuery = query;
+  historyError = "";
+  const layout = document.querySelector(".history-layout");
+  if (layout) layout.setAttribute("aria-busy", "true");
+  else render();
+  try {
+    const res = await app.callServerTool({ name: "get_power_history", arguments: query });
+    if (request !== historyRequest || view !== "history") return;
+    const history = res.structuredContent as unknown as PowerHistory | undefined;
+    if (res.isError || !history?.day) {
+      const first = res.content?.[0];
+      throw new Error(first?.type === "text" ? first.text : "无法读取历史记录");
+    }
+    historyData = history;
+    historyQuery = { date: history.day.date };
+    pricePerKwh = history.price_per_kwh;
+  } catch (err) {
+    if (request !== historyRequest || view !== "history") return;
+    historyError = err instanceof Error ? err.message : "无法读取历史记录";
+  }
+  const focus = document.activeElement as HTMLElement | null;
+  render();
+  if (focus?.dataset.date) {
+    document.querySelector<HTMLButtonElement>('.cal-day[aria-pressed="true"]')?.focus({ preventScroll: true });
+  } else if (focus?.id) {
+    document.getElementById(focus.id)?.focus({ preventScroll: true });
+  }
+}
+
 async function refreshNow(): Promise<void> {
-  if (inFlight) return;
-  inFlight = true;
+  if (view === "history") return loadHistory(historyQuery);
+  const request = ++summaryRequest;
   try {
     const res = await app.callServerTool({
       name: "get_power_summary",
       arguments: {
         app_range: appRange,
-        week_mode: weekMode,
+        ...(data?.settings ? { week_mode: weekMode } : {}),
         app_limit: 30,
       },
     });
     const sc = res.structuredContent as unknown as PowerSummary | undefined;
-    if (sc) {
-      applySummary(sc);
-      render();
+    if (request !== summaryRequest || view !== "overview") return;
+    if (res.isError || !sc) {
+      const first = res.content?.[0];
+      throw new Error(first?.type === "text" ? first.text : "读取失败，请重新刷新。");
     }
-  } catch {
-    // ignore
-  } finally {
-    inFlight = false;
+    applySummary(sc);
+  } catch (err) {
+    if (request !== summaryRequest || view !== "overview") return;
+    summaryError = err instanceof Error ? err.message : "读取失败，请重新刷新。";
   }
+  if (!editingPrice && document.activeElement?.id !== "app-search") render();
 }
 
 function applySummary(sc: PowerSummary): void {
+  summaryError = "";
   data = sc;
   if (sc.settings) {
     pricePerKwh = sc.settings.price_per_kwh ?? pricePerKwh;
@@ -976,7 +1147,7 @@ app.ontoolinput = () => {
 
 app.ontoolresult = (result) => {
   const sc = result.structuredContent as unknown as PowerSummary | undefined;
-  if (sc) {
+  if (sc?.machine || sc?.error) {
     applySummary(sc);
     render();
   }
@@ -1002,8 +1173,19 @@ async function boot(): Promise<void> {
     if (!data) refreshNow();
   }, 400);
 
+  let viewportWidth = document.documentElement.clientWidth;
+  let resizeTimer: number;
+  window.addEventListener("resize", () => {
+    if (viewportWidth === document.documentElement.clientWidth) return;
+    viewportWidth = document.documentElement.clientWidth;
+    clearTimeout(resizeTimer);
+    resizeTimer = window.setTimeout(() => {
+      if (!editingPrice) render();
+    }, 120);
+  });
+
   setInterval(() => {
-    if (autoRefresh && !editingPrice && document.visibilityState !== "hidden") {
+    if (view === "overview" && autoRefresh && !editingPrice && document.activeElement?.id !== "app-search" && document.visibilityState !== "hidden") {
       refreshNow();
     }
   }, 5000);

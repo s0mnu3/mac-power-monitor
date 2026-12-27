@@ -6,9 +6,13 @@ Active and sleep average power are strictly separated so sleep never dilutes act
 Zero third-party Python dependencies.
 """
 
+from __future__ import annotations
+
+import calendar
 import datetime
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -49,23 +53,94 @@ def set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
     conn.commit()
 
 
-def local_day_bounds(now_dt: datetime.datetime):
-    start = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
-    end = start + datetime.timedelta(days=1)
-    return int(start.timestamp()), int(end.timestamp())
-
-
-def local_week_start(now_dt: datetime.datetime, week_mode: str) -> int:
-    today_start = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
-    if week_mode == "calendar":
-        monday = today_start - datetime.timedelta(days=today_start.weekday())
-        return int(monday.timestamp())
-    start_7d = today_start - datetime.timedelta(days=6)
-    return int(start_7d.timestamp())
+def midnight(day: datetime.date) -> int:
+    return int(datetime.datetime.combine(day, datetime.time.min).timestamp())
 
 
 def safe_avg_w(wh: float, sec: float) -> float:
     return (wh * 3600.0 / sec) if sec > 0 else 0.0
+
+
+def energy_stats(rows: list[sqlite3.Row], price: float) -> dict:
+    """Sum unrounded hourly readings before computing costs and time-weighted averages."""
+    active_sec = sum(r["active_sec"] for r in rows)
+    sleep_sec = sum(r["sleep_sec"] for r in rows)
+    stats = {
+        "has_data": bool(rows),
+        "active_sec": round(active_sec, 1),
+        "sleep_sec": round(sleep_sec, 1),
+        "peak_w": round(max((r["peak_w"] for r in rows), default=0.0), 2),
+        "min_w": round(min((r["min_w"] for r in rows if r["min_w"] < 9000), default=0.0), 2),
+        "gpu_wh": round(sum(r["gpu_wh"] for r in rows), 2),
+        "max_temp_c": round(max((r["max_temp_c"] for r in rows), default=0.0), 1),
+    }
+    for prefix, active_col, sleep_col in (
+        ("", "energy_wh", "sleep_energy_wh"),
+        ("wall_", "wall_energy_wh", "sleep_wall_energy_wh"),
+    ):
+        active = sum(r[active_col] for r in rows)
+        sleep = sum(r[sleep_col] for r in rows)
+        stats[prefix + "total_wh"] = round(active + sleep, 2)
+        stats[prefix + "active_wh"] = round(active, 2)
+        stats[prefix + "sleep_wh"] = round(sleep, 2)
+        stats[prefix + "active_avg_w"] = round(safe_avg_w(active, active_sec), 2)
+        stats[prefix + "avg_w"] = stats[prefix + "active_avg_w"]
+        stats[prefix + "sleep_avg_w"] = round(safe_avg_w(sleep, sleep_sec), 2)
+        stats[prefix + "cost_cny"] = round((active + sleep) / 1000 * price, 4)
+    return stats
+
+
+def read_period(conn: sqlite3.Connection, first: datetime.date, last: datetime.date, price: float):
+    """Read one inclusive local date range in a single indexed query."""
+    rows = conn.execute(
+        "SELECT * FROM hourly_stats WHERE hour_ts >= ? AND hour_ts < ? ORDER BY hour_ts",
+        (midnight(first), midnight(last + datetime.timedelta(days=1))),
+    ).fetchall()
+    by_day = {first + datetime.timedelta(days=i): [] for i in range((last - first).days + 1)}
+    for row in rows:
+        by_day[datetime.date.fromtimestamp(row["hour_ts"])].append(row)
+
+    daily = {
+        day: {"date": day.isoformat(), **energy_stats(hours, price)}
+        for day, hours in by_day.items()
+    }
+    stats = energy_stats(rows, price)
+    stats["days_recorded"] = sum(bool(hours) for hours in by_day.values())
+    denom = max(1, stats["days_recorded"])
+    stats["daily_avg_wh"] = round(sum(r["energy_wh"] + r["sleep_energy_wh"] for r in rows) / denom, 2)
+    stats["wall_daily_avg_wh"] = round(sum(r["wall_energy_wh"] + r["sleep_wall_energy_wh"] for r in rows) / denom, 2)
+    return stats, daily, by_day
+
+
+def chart_point(stats: dict) -> dict:
+    fields = (
+        "active_wh", "sleep_wh", "wall_active_wh", "wall_sleep_wh",
+        "avg_w", "wall_avg_w", "sleep_avg_w", "wall_sleep_avg_w",
+        "peak_w", "active_sec", "sleep_sec",
+    )
+    return {
+        **{key: stats[key] for key in fields},
+        "energy_wh": stats["total_wh"],
+        "wall_energy_wh": stats["wall_total_wh"],
+    }
+
+
+def hourly_series(day: datetime.date, rows: list[sqlite3.Row]) -> list[dict]:
+    # The daemon buckets by epoch hour. Walk real hours between local midnights
+    # so a daylight-saving change doesn't lose an hour or include tomorrow.
+    first = (midnight(day) + 3599) // 3600 * 3600
+    end = midnight(day + datetime.timedelta(days=1))
+    by_hour = {r["hour_ts"]: r for r in rows}
+    points = []
+    for ts in range(first, end, 3600):
+        dt = datetime.datetime.fromtimestamp(ts)
+        row = by_hour.get(ts)
+        points.append({
+            "hour": dt.hour,
+            "label": dt.strftime("%H:%M") + (" (2)" if dt.fold else ""),
+            **chart_point(energy_stats([row] if row else [], 0)),
+        })
+    return points
 
 
 def query_power_summary(
@@ -76,7 +151,8 @@ def query_power_summary(
 ) -> dict:
     now_ts = int(time.time())
     now_dt = datetime.datetime.fromtimestamp(now_ts)
-    today_start_ts, today_end_ts = local_day_bounds(now_dt)
+    today = now_dt.date()
+    today_start_ts = midnight(today)
 
     if not DB_PATH.exists():
         return {
@@ -96,7 +172,8 @@ def query_power_summary(
         if metric_mode not in ("system", "wall"):
             metric_mode = "system"
 
-        week_start_ts = local_week_start(now_dt, eff_week_mode)
+        week_start = today - datetime.timedelta(days=today.weekday() if eff_week_mode == "calendar" else 6)
+        week_start_ts = midnight(week_start)
 
         latest = conn.execute(
             "SELECT * FROM samples ORDER BY ts DESC LIMIT 1"
@@ -120,231 +197,19 @@ def query_power_summary(
             "external_connected": bool(latest["external_connected"]) if latest else True,
         }
 
-        # Today stats: strictly separate active vs sleep
-        today_row = conn.execute(
-            """
-            SELECT
-                COALESCE(SUM(energy_wh), 0) AS active_wh,
-                COALESCE(SUM(wall_energy_wh), 0) AS wall_active_wh,
-                COALESCE(SUM(active_sec), 0) AS active_sec,
-                COALESCE(SUM(sleep_energy_wh), 0) AS sleep_wh,
-                COALESCE(SUM(sleep_wall_energy_wh), 0) AS wall_sleep_wh,
-                COALESCE(SUM(sleep_sec), 0) AS sleep_sec,
-                COALESCE(MAX(peak_w), 0) AS peak_w,
-                COALESCE(MIN(CASE WHEN min_w < 9000 THEN min_w END), 0) AS min_w,
-                COALESCE(SUM(gpu_wh), 0) AS gpu_wh,
-                COALESCE(MAX(max_temp_c), 0) AS max_temp_c
-            FROM hourly_stats
-            WHERE hour_ts >= ? AND hour_ts < ?
-            """,
-            (today_start_ts, today_end_ts),
-        ).fetchone()
-
-        t_act_wh = float(today_row["active_wh"])
-        t_wall_act_wh = float(today_row["wall_active_wh"])
-        t_act_sec = float(today_row["active_sec"])
-        t_slp_wh = float(today_row["sleep_wh"])
-        t_wall_slp_wh = float(today_row["wall_sleep_wh"])
-        t_slp_sec = float(today_row["sleep_sec"])
-
-        t_tot_wh = t_act_wh + t_slp_wh
-        t_wall_tot_wh = t_wall_act_wh + t_wall_slp_wh
-
-        today_stats = {
-            "date": now_dt.strftime("%Y-%m-%d"),
-            "total_wh": round(t_tot_wh, 2),
-            "wall_total_wh": round(t_wall_tot_wh, 2),
-            "active_wh": round(t_act_wh, 2),
-            "wall_active_wh": round(t_wall_act_wh, 2),
-            "avg_w": round(safe_avg_w(t_act_wh, t_act_sec), 2),
-            "wall_avg_w": round(safe_avg_w(t_wall_act_wh, t_act_sec), 2),
-            "active_avg_w": round(safe_avg_w(t_act_wh, t_act_sec), 2),
-            "wall_active_avg_w": round(safe_avg_w(t_wall_act_wh, t_act_sec), 2),
-            "sleep_wh": round(t_slp_wh, 2),
-            "wall_sleep_wh": round(t_wall_slp_wh, 2),
-            "sleep_avg_w": round(safe_avg_w(t_slp_wh, t_slp_sec), 2),
-            "wall_sleep_avg_w": round(safe_avg_w(t_wall_slp_wh, t_slp_sec), 2),
-            "sleep_sec": round(t_slp_sec, 1),
-            "peak_w": round(float(today_row["peak_w"]), 2),
-            "min_w": round(float(today_row["min_w"]), 2),
-            "gpu_wh": round(float(today_row["gpu_wh"]), 2),
-            "max_temp_c": round(float(today_row["max_temp_c"]), 1),
-            "active_sec": round(t_act_sec, 1),
-            "cost_cny": round((t_tot_wh / 1000.0) * eff_price, 4),
-            "wall_cost_cny": round((t_wall_tot_wh / 1000.0) * eff_price, 4),
-        }
-
-        # Week stats: strictly separate active vs sleep
-        week_row = conn.execute(
-            """
-            SELECT
-                COALESCE(SUM(energy_wh), 0) AS active_wh,
-                COALESCE(SUM(wall_energy_wh), 0) AS wall_active_wh,
-                COALESCE(SUM(active_sec), 0) AS active_sec,
-                COALESCE(SUM(sleep_energy_wh), 0) AS sleep_wh,
-                COALESCE(SUM(sleep_wall_energy_wh), 0) AS wall_sleep_wh,
-                COALESCE(SUM(sleep_sec), 0) AS sleep_sec,
-                COALESCE(MAX(peak_w), 0) AS peak_w,
-                COALESCE(SUM(gpu_wh), 0) AS gpu_wh
-            FROM hourly_stats
-            WHERE hour_ts >= ?
-            """,
-            (week_start_ts,),
-        ).fetchone()
-
-        w_act_wh = float(week_row["active_wh"])
-        w_wall_act_wh = float(week_row["wall_active_wh"])
-        w_act_sec = float(week_row["active_sec"])
-        w_slp_wh = float(week_row["sleep_wh"])
-        w_wall_slp_wh = float(week_row["wall_sleep_wh"])
-        w_slp_sec = float(week_row["sleep_sec"])
-
-        w_tot_wh = w_act_wh + w_slp_wh
-        w_wall_tot_wh = w_wall_act_wh + w_wall_slp_wh
-
-        daily_series = []
-        days_with_data = 0
-        today_zero = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
-        span_days = 7 if eff_week_mode == "7d" else (today_zero.weekday() + 1)
-        start_day_dt = today_zero - datetime.timedelta(days=span_days - 1)
-        for i in range(span_days):
-            d_dt = start_day_dt + datetime.timedelta(days=i)
-            d_start = int(d_dt.timestamp())
-            d_end = int((d_dt + datetime.timedelta(days=1)).timestamp())
-            d_row = conn.execute(
-                """
-                SELECT
-                    COALESCE(SUM(energy_wh), 0) AS act_wh,
-                    COALESCE(SUM(wall_energy_wh), 0) AS wall_act_wh,
-                    COALESCE(SUM(active_sec), 0) AS act_sec,
-                    COALESCE(SUM(sleep_energy_wh), 0) AS slp_wh,
-                    COALESCE(SUM(sleep_wall_energy_wh), 0) AS wall_slp_wh,
-                    COALESCE(SUM(sleep_sec), 0) AS slp_sec,
-                    COALESCE(MAX(peak_w), 0) AS peak_w
-                FROM hourly_stats
-                WHERE hour_ts >= ? AND hour_ts < ?
-                """,
-                (d_start, d_end),
-            ).fetchone()
-            da_wh = float(d_row["act_wh"])
-            da_wall = float(d_row["wall_act_wh"])
-            da_sec = float(d_row["act_sec"])
-            ds_wh = float(d_row["slp_wh"])
-            ds_wall = float(d_row["wall_slp_wh"])
-            ds_sec = float(d_row["slp_sec"])
-            if da_sec > 0 or ds_sec > 0:
-                days_with_data += 1
-            daily_series.append(
-                {
-                    "date": d_dt.strftime("%Y-%m-%d"),
-                    "label": d_dt.strftime("%m/%d"),
-                    "weekday": ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][d_dt.weekday()],
-                    "active_wh": round(da_wh, 2),
-                    "sleep_wh": round(ds_wh, 2),
-                    "energy_wh": round(da_wh + ds_wh, 2),
-                    "wall_active_wh": round(da_wall, 2),
-                    "wall_sleep_wh": round(ds_wall, 2),
-                    "wall_energy_wh": round(da_wall + ds_wall, 2),
-                    "avg_w": round(safe_avg_w(da_wh, da_sec), 2),
-                    "wall_avg_w": round(safe_avg_w(da_wall, da_sec), 2),
-                    "sleep_avg_w": round(safe_avg_w(ds_wh, ds_sec), 2),
-                    "wall_sleep_avg_w": round(safe_avg_w(ds_wall, ds_sec), 2),
-                    "peak_w": round(float(d_row["peak_w"]), 2),
-                    "active_sec": round(da_sec, 1),
-                    "sleep_sec": round(ds_sec, 1),
-                }
-            )
-
-        denom_days = max(1, days_with_data)
-        week_stats = {
-            "mode": eff_week_mode,
-            "start_date": start_day_dt.strftime("%Y-%m-%d"),
-            "end_date": now_dt.strftime("%Y-%m-%d"),
-            "days_recorded": days_with_data,
-            "total_wh": round(w_tot_wh, 2),
-            "wall_total_wh": round(w_wall_tot_wh, 2),
-            "active_wh": round(w_act_wh, 2),
-            "wall_active_wh": round(w_wall_act_wh, 2),
-            "avg_w": round(safe_avg_w(w_act_wh, w_act_sec), 2),
-            "wall_avg_w": round(safe_avg_w(w_wall_act_wh, w_act_sec), 2),
-            "active_avg_w": round(safe_avg_w(w_act_wh, w_act_sec), 2),
-            "wall_active_avg_w": round(safe_avg_w(w_wall_act_wh, w_act_sec), 2),
-            "sleep_wh": round(w_slp_wh, 2),
-            "wall_sleep_wh": round(w_wall_slp_wh, 2),
-            "sleep_avg_w": round(safe_avg_w(w_slp_wh, w_slp_sec), 2),
-            "wall_sleep_avg_w": round(safe_avg_w(w_wall_slp_wh, w_slp_sec), 2),
-            "sleep_sec": round(w_slp_sec, 1),
-            "daily_avg_wh": round(w_tot_wh / denom_days, 2),
-            "wall_daily_avg_wh": round(w_wall_tot_wh / denom_days, 2),
-            "peak_w": round(float(week_row["peak_w"]), 2),
-            "gpu_wh": round(float(week_row["gpu_wh"]), 2),
-            "active_sec": round(w_act_sec, 1),
-            "cost_cny": round((w_tot_wh / 1000.0) * eff_price, 4),
-            "wall_cost_cny": round((w_wall_tot_wh / 1000.0) * eff_price, 4),
-        }
-
-        # Today 24-hour series (active + sleep separated)
-        hourly_rows = conn.execute(
-            """
-            SELECT hour_ts, energy_wh, wall_energy_wh, active_sec, peak_w, gpu_wh, max_temp_c,
-                   sleep_energy_wh, sleep_wall_energy_wh, sleep_sec
-            FROM hourly_stats
-            WHERE hour_ts >= ? AND hour_ts < ?
-            ORDER BY hour_ts ASC
-            """,
-            (today_start_ts, today_end_ts),
-        ).fetchall()
-        hourly_map = {int(r["hour_ts"]): r for r in hourly_rows}
-        today_hourly = []
-        for h in range(24):
-            h_ts = today_start_ts + h * 3600
-            r = hourly_map.get(h_ts)
-            if r:
-                ha_wh = float(r["energy_wh"])
-                ha_wall = float(r["wall_energy_wh"])
-                ha_sec = float(r["active_sec"])
-                hs_wh = float(r["sleep_energy_wh"])
-                hs_wall = float(r["sleep_wall_energy_wh"])
-                hs_sec = float(r["sleep_sec"])
-                today_hourly.append(
-                    {
-                        "hour": h,
-                        "label": f"{h:02d}:00",
-                        "active_wh": round(ha_wh, 2),
-                        "sleep_wh": round(hs_wh, 2),
-                        "energy_wh": round(ha_wh + hs_wh, 2),
-                        "wall_active_wh": round(ha_wall, 2),
-                        "wall_sleep_wh": round(hs_wall, 2),
-                        "wall_energy_wh": round(ha_wall + hs_wall, 2),
-                        "avg_w": round(safe_avg_w(ha_wh, ha_sec), 2),
-                        "wall_avg_w": round(safe_avg_w(ha_wall, ha_sec), 2),
-                        "sleep_avg_w": round(safe_avg_w(hs_wh, hs_sec), 2),
-                        "wall_sleep_avg_w": round(safe_avg_w(hs_wall, hs_sec), 2),
-                        "peak_w": round(float(r["peak_w"]), 2),
-                        "active_sec": round(ha_sec, 1),
-                        "sleep_sec": round(hs_sec, 1),
-                    }
-                )
-            else:
-                today_hourly.append(
-                    {
-                        "hour": h,
-                        "label": f"{h:02d}:00",
-                        "active_wh": 0.0,
-                        "sleep_wh": 0.0,
-                        "energy_wh": 0.0,
-                        "wall_active_wh": 0.0,
-                        "wall_sleep_wh": 0.0,
-                        "wall_energy_wh": 0.0,
-                        "avg_w": 0.0,
-                        "wall_avg_w": 0.0,
-                        "sleep_avg_w": 0.0,
-                        "wall_sleep_avg_w": 0.0,
-                        "peak_w": 0.0,
-                        "active_sec": 0.0,
-                        "sleep_sec": 0.0,
-                    }
-                )
+        week_stats, daily, by_day = read_period(conn, week_start, today, eff_price)
+        week_stats.update(mode=eff_week_mode, start_date=week_start.isoformat(), end_date=today.isoformat())
+        today_stats = daily[today]
+        today_hourly = hourly_series(today, by_day[today])
+        daily_series = [
+            {
+                "date": stats["date"],
+                "label": day.strftime("%m/%d"),
+                "weekday": "周" + "一二三四五六日"[day.weekday()],
+                **chart_point(stats),
+            }
+            for day, stats in daily.items()
+        ]
 
         # Recent sleep sessions (within selected week range)
         sleep_sessions = []
@@ -468,7 +333,7 @@ def query_power_summary(
                 for r in conn.execute("SELECT app_name, mem_mb, proc_count, est_system_w FROM app_realtime").fetchall()
             }
 
-            period_sec = t_act_sec if eff_app_range == "today" else w_act_sec
+            period_sec = (today_stats if eff_app_range == "today" else week_stats)["active_sec"]
             for r in rows:
                 hw_wh = float(r["hw_wh"])
                 est_wh = float(r["est_sys_wh"])
@@ -524,13 +389,97 @@ def query_power_summary(
         conn.close()
 
 
+def query_power_history(month: str | None = None, date: str | None = None) -> dict:
+    today = datetime.date.fromtimestamp(time.time())
+    selected = None
+    if date is not None:
+        if not isinstance(date, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date):
+            raise ValueError("请按 YYYY-MM-DD 指定日期")
+        try:
+            selected = datetime.date.fromisoformat(date)
+        except ValueError:
+            raise ValueError("指定的日期不存在") from None
+        if selected > today:
+            raise ValueError("不能查询未来日期")
+    if month is None:
+        month = (selected or today).isoformat()[:7]
+    if not isinstance(month, str) or not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", month):
+        raise ValueError("请按 YYYY-MM 指定月份")
+    if month < "1970-01" or month > today.isoformat()[:7]:
+        raise ValueError("请选择 1970 年 1 月至本月之间的月份")
+    if selected and not selected.isoformat().startswith(month):
+        raise ValueError("指定的日期与月份不一致")
+
+    first = datetime.date.fromisoformat(month + "-01")
+    last = first.replace(day=calendar.monthrange(first.year, first.month)[1])
+    if not DB_PATH.exists():
+        raise ValueError("数据库尚未生成，请确认后台采集服务 mac-power-daemon 已启动。")
+    conn = open_db()
+    try:
+        price = float(get_meta(conn).get("price_per_kwh", "0.60"))
+        summary, daily, by_day = read_period(conn, first, min(last, today), price)
+    finally:
+        conn.close()
+
+    if selected is None:
+        selected = max((d for d, hours in by_day.items() if hours), default=min(last, today))
+    days = []
+    for number in range(1, last.day + 1):
+        day = first.replace(day=number)
+        stats = daily.get(day)
+        recorded = bool(stats and stats["has_data"])
+        days.append({
+            "date": day.isoformat(),
+            "has_data": recorded,
+            "total_wh": stats["total_wh"] if recorded else None,
+            "wall_total_wh": stats["wall_total_wh"] if recorded else None,
+        })
+    return {
+        "month": month,
+        "today": today.isoformat(),
+        "first_weekday": first.weekday(),
+        "price_per_kwh": price,
+        "summary": summary,
+        "days": days,
+        "day": daily[selected],
+        "hourly": hourly_series(selected, by_day[selected]),
+    }
+
+
+def format_history_text(data: dict, show_days: bool) -> str:
+    month, summary, day = data["month"], data["summary"], data["day"]
+    if not summary["has_data"]:
+        target = month if show_days else day["date"]
+        return f"{target} 暂无采集记录。"
+    lines = [
+        f"{month} 已记录 {summary['days_recorded']} 天，整机合计 {summary['total_wh']:.2f} Wh，"
+        f"墙插估算 {summary['wall_total_wh']:.2f} Wh。"
+    ]
+    if show_days:
+        lines.extend(
+            f"{d['date']} 整机 {d['total_wh']:.2f} Wh，墙插估算 {d['wall_total_wh']:.2f} Wh"
+            for d in data["days"] if d["has_data"]
+        )
+    elif day["has_data"]:
+        lines.append(
+            f"{day['date']} 整机 {day['total_wh']:.2f} Wh（{day['total_wh']/1000:.5f} 度），"
+            f"运行 {day['active_wh']:.2f} Wh（均 {day['active_avg_w']:.2f} W，{day['active_sec']/3600:.2f} 小时），"
+            f"休眠 {day['sleep_wh']:.2f} Wh（均 {day['sleep_avg_w']:.2f} W，{day['sleep_sec']/3600:.2f} 小时）。"
+            f"墙插估算 {day['wall_total_wh']:.2f} Wh。按当前电价 ¥{data['price_per_kwh']:.3f}/度，"
+            f"整机电费约 ¥{day['cost_cny']:.4f}，墙插电费约 ¥{day['wall_cost_cny']:.4f}。"
+        )
+    else:
+        lines.append(f"{day['date']} 暂无采集记录。")
+    return "\n".join(lines)
+
+
 def query_app_history(app_name: str, days: int = 7) -> dict:
     if not DB_PATH.exists():
         return {"error": "数据库不存在"}
     days = max(1, min(int(days), 30))
     now_ts = int(time.time())
     now_dt = datetime.datetime.fromtimestamp(now_ts)
-    today_start_ts, _ = local_day_bounds(now_dt)
+    today_start_ts = midnight(now_dt.date())
     since_ts = int((now_dt.replace(hour=0, minute=0, second=0, microsecond=0) - datetime.timedelta(days=days - 1)).timestamp())
 
     conn = open_db()
@@ -633,7 +582,7 @@ TOOLS = [
     {
         "name": "open_power_dashboard",
         "title": "Mac 能耗监控",
-        "description": "打开 Mac 实时功耗、运行/休眠分离的日总日均与周总周均能耗，以及单软件耗电排行可视化面板。",
+        "description": "打开 Mac 实时功耗、运行/休眠分离的日周能耗、历史耗电日历与单软件耗电排行面板。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -693,6 +642,21 @@ TOOLS = [
                 "visibility": ["app", "model"],
             }
         },
+    },
+    {
+        "name": "get_power_history",
+        "title": "查询 Mac 历史每日耗电量",
+        "description": "按本机日期查询某天的整机及墙插耗电、运行和休眠明细、分时趋势与电费，或按月查看每天的耗电量。默认查询本月，未指定日期时附带该月最近有记录的一天。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "month": {"type": "string", "description": "查询月份，格式 YYYY-MM，例如 2026-01。"},
+                "date": {"type": "string", "description": "查询日期，格式 YYYY-MM-DD，例如 2026-01-15。可单独传入。"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True},
+        "_meta": {"ui": {"visibility": ["app", "model"]}},
     },
     {
         "name": "get_app_power_history",
@@ -766,7 +730,7 @@ def handle_request(req: dict) -> None:
                     },
                     "serverInfo": {
                         "name": "mac-power-monitor",
-                        "version": "1.1.0",
+                        "version": "1.2.0",
                     },
                 },
             }
@@ -787,7 +751,7 @@ def handle_request(req: dict) -> None:
                         {
                             "uri": APP_URI,
                             "name": "Mac 能耗监控面板",
-                            "description": "实时功耗、运行/休眠分离的日/周能耗与单软件耗电排行仪表盘",
+                            "description": "实时功耗、运行/休眠分离的日/周能耗、历史日历与单软件耗电排行仪表盘",
                             "mimeType": MIME_MCP_APP,
                             "_meta": {"ui": {"prefersBorder": False}},
                         }
@@ -862,6 +826,19 @@ def handle_request(req: dict) -> None:
                         },
                     }
                 )
+                return
+
+            if name == "get_power_history":
+                data = query_power_history(month=args.get("month"), date=args.get("date"))
+                txt = format_history_text(data, show_days=args.get("date") is None)
+                send_response({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": txt}],
+                        "structuredContent": data,
+                    },
+                })
                 return
 
             if name == "get_app_power_history":
