@@ -15,9 +15,9 @@ echo "==> 移除应用包..."
 rm -rf "/Applications/MacPowerBar.app" "$HOME/Applications/MacPowerBar.app"
 
 if [ "${1:-}" = "--purge-data" ]; then
-  echo "==> 清理历史能耗数据库 ($DATA_DIR)..."
+  echo "==> 清理历史能耗数据库 (${DATA_DIR})..."
   rm -rf "$DATA_DIR"
   echo "✅ 已彻底卸载 MacPowerBar 及所有历史数据。"
 else
-  echo "✅ 已卸载 MacPowerBar（历史数据库保留于 $DATA_DIR，如需清理请执行 ./uninstall.sh --purge-data）。"
+  echo "✅ 已卸载 MacPowerBar（历史数据库保留于 ${DATA_DIR}，如需清理请执行 ./uninstall.sh --purge-data）。"
 fi
