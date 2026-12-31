@@ -2,22 +2,22 @@
 set -euo pipefail
 
 UID_NUM="$(id -u)"
-LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
-PLUGIN_DIR="$HOME/.gemini/config/plugins/mac-power"
+LABEL="com.mac-power-monitor.menubar"
+PLIST_PATH="$HOME/Library/LaunchAgents/${LABEL}.plist"
 DATA_DIR="$HOME/Library/Application Support/MacPowerStats"
 
-echo "==> 停止并移除 launchd 后台守护进程..."
-LABEL="com.mac-power-monitor.daemon"
+echo "==> 退出运行中的 MacPowerBar 并移除登录自启项..."
+pkill -x MacPowerBar 2>/dev/null || true
 launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
-rm -f "$LAUNCH_AGENTS_DIR/${LABEL}.plist"
+rm -f "$PLIST_PATH"
 
-echo "==> 移除 Antigravity 插件目录 ($PLUGIN_DIR)..."
-rm -rf "$PLUGIN_DIR"
+echo "==> 移除应用包..."
+rm -rf "/Applications/MacPowerBar.app" "$HOME/Applications/MacPowerBar.app"
 
 if [ "${1:-}" = "--purge-data" ]; then
   echo "==> 清理历史能耗数据库 ($DATA_DIR)..."
   rm -rf "$DATA_DIR"
-  echo "✅ 已彻底卸载插件与所有历史数据。"
+  echo "✅ 已彻底卸载 MacPowerBar 及所有历史数据。"
 else
-  echo "✅ 已卸载插件与后台采集服务（历史数据库已保留于 $DATA_DIR，如需清理请执行 ./uninstall.sh --purge-data）。"
+  echo "✅ 已卸载 MacPowerBar（历史数据库保留于 $DATA_DIR，如需清理请执行 ./uninstall.sh --purge-data）。"
 fi

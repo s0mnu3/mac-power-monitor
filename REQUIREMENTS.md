@@ -16,6 +16,7 @@
    - 记录 Mac 休眠期间消耗的电量与休眠平均功耗；
    - **运行平均功耗**与**休眠平均功耗**严格分开计算，休眠不能稀释运行日均/周均功耗。
 6. **打包发布**：「把要求记录然后打包发布一个新项目到 github 里」
+7. **独立系统菜单栏分支**：「mac 的做一个分支吧，不是 atg 的插件而是系统的插件单独存在」→ 新增 `standalone-menubar` 分支，以纯原生 Swift + SwiftUI macOS 菜单栏常驻应用（`MacPowerBar.app`，`LSUIElement = true`）独立运行，不依赖 Antigravity、Python 或 Node.js，且与 `main` 分支共用同一 SQLite 数据库。
 
 ---
 
